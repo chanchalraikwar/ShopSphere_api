@@ -15,6 +15,9 @@ using IStripeClient = Stripe.IStripeClient;
 
 var builder = WebApplication.CreateBuilder(args);
 
+// Environment variables are loaded automatically by
+// WebApplication.CreateBuilder(args).
+
 // Controllers
 builder.Services.AddControllers();
 
@@ -28,6 +31,7 @@ builder.Services.AddScoped<AuthService>();
 builder.Services.AddScoped<OrderService>();
 builder.Services.AddScoped<PaymentService>();
 
+// Redis
 builder.Services.AddSingleton<RedisService>();
 
 // Stripe Configuration
@@ -37,7 +41,8 @@ var stripeSecretKey =
 if (string.IsNullOrWhiteSpace(stripeSecretKey))
 {
     throw new InvalidOperationException(
-        "Stripe:SecretKey is missing. Configure it using .NET User Secrets.");
+        "Stripe:SecretKey is missing. " +
+        "Configure Stripe__SecretKey in environment variables.");
 }
 
 if (!stripeSecretKey.StartsWith(
@@ -48,7 +53,8 @@ if (!stripeSecretKey.StartsWith(
         StringComparison.Ordinal))
 {
     throw new InvalidOperationException(
-        "Invalid Stripe key. The backend requires a secret key beginning with sk_test_ or sk_live_. Never use a publishable pk_ key.");
+        "Invalid Stripe secret key. " +
+        "The backend requires a key beginning with sk_test_ or sk_live_.");
 }
 
 builder.Services.AddSingleton<IStripeClient>(
@@ -64,17 +70,32 @@ builder.Services.AddScoped<
     PasswordHasher<User>>();
 
 // JWT Authentication
-var jwtSecret = builder.Configuration["Jwt:Secret"]
-    ?? throw new InvalidOperationException(
-        "JWT secret is missing. Configure Jwt:Secret.");
+var jwtSecret =
+    builder.Configuration["Jwt:Secret"];
 
-var jwtIssuer = builder.Configuration["Jwt:Issuer"]
-    ?? throw new InvalidOperationException(
-        "JWT issuer is missing.");
+var jwtIssuer =
+    builder.Configuration["Jwt:Issuer"];
 
-var jwtAudience = builder.Configuration["Jwt:Audience"]
-    ?? throw new InvalidOperationException(
-        "JWT audience is missing.");
+var jwtAudience =
+    builder.Configuration["Jwt:Audience"];
+
+if (string.IsNullOrWhiteSpace(jwtSecret))
+{
+    throw new InvalidOperationException(
+        "JWT secret is missing. Configure Jwt__Secret.");
+}
+
+if (string.IsNullOrWhiteSpace(jwtIssuer))
+{
+    throw new InvalidOperationException(
+        "JWT issuer is missing. Configure Jwt__Issuer.");
+}
+
+if (string.IsNullOrWhiteSpace(jwtAudience))
+{
+    throw new InvalidOperationException(
+        "JWT audience is missing. Configure Jwt__Audience.");
+}
 
 var keyBytes = Encoding.UTF8.GetBytes(jwtSecret);
 
@@ -114,13 +135,27 @@ builder.Services
 
 builder.Services.AddAuthorization();
 
-// CORS
+// CORS Configuration
+// Render: Cors__AllowedOrigins__0
+// Local:  Cors__AllowedOrigins__1
+var allowedOrigins = builder.Configuration
+    .GetSection("Cors:AllowedOrigins")
+    .Get<string[]>();
+
+if (allowedOrigins == null || allowedOrigins.Length == 0)
+{
+    allowedOrigins = new[]
+    {
+        "http://localhost:4200"
+    };
+}
+
 builder.Services.AddCors(options =>
 {
     options.AddPolicy("AngularPolicy", policy =>
     {
         policy
-            .WithOrigins("http://localhost:4200")
+            .WithOrigins(allowedOrigins)
             .AllowAnyHeader()
             .AllowAnyMethod();
     });
@@ -133,10 +168,10 @@ builder.Services.AddSwaggerGen();
 // Build Application
 var app = builder.Build();
 
-// Middleware Pipeline
+// Exception Handling
 app.UseExceptionHandler();
 
-// Explicitly configure wwwroot for uploaded images.
+// Configure wwwroot for uploaded images
 var webRootPath = Path.Combine(
     app.Environment.ContentRootPath,
     "wwwroot");
@@ -148,6 +183,7 @@ app.UseStaticFiles(new StaticFileOptions
     FileProvider = new PhysicalFileProvider(webRootPath)
 });
 
+// Swagger - Development only
 if (app.Environment.IsDevelopment())
 {
     app.UseSwagger();
@@ -156,13 +192,17 @@ if (app.Environment.IsDevelopment())
 
 app.UseRouting();
 
+// CORS
 app.UseCors("AngularPolicy");
 
+// Redis Rate Limiting
 app.UseMiddleware<RedisRateLimitingMiddleware>();
 
+// Authentication and Authorization
 app.UseAuthentication();
 app.UseAuthorization();
 
+// Controllers
 app.MapControllers();
 
 // Initialize Database Indexes

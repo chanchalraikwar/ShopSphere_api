@@ -15,10 +15,9 @@ using IStripeClient = Stripe.IStripeClient;
 
 var builder = WebApplication.CreateBuilder(args);
 
-// Environment variables are loaded automatically by
-// WebApplication.CreateBuilder(args).
-
-// Controllers
+// Environment variables are loaded automatically.
+ 
+/// Controllers
 builder.Services.AddControllers();
 
 // MongoDB
@@ -136,8 +135,7 @@ builder.Services
 builder.Services.AddAuthorization();
 
 // CORS Configuration
-// Render: Cors__AllowedOrigins__0
-// Local:  Cors__AllowedOrigins__1
+// Supports Vercel deployment and local Angular development.
 var allowedOrigins = builder.Configuration
     .GetSection("Cors:AllowedOrigins")
     .Get<string[]>();
@@ -146,7 +144,8 @@ if (allowedOrigins == null || allowedOrigins.Length == 0)
 {
     allowedOrigins = new[]
     {
-        "http://localhost:4200"
+        "http://localhost:4200",
+        "https://shop-sphere-ui-git-main-chanchal7.vercel.app"
     };
 }
 
@@ -183,16 +182,18 @@ app.UseStaticFiles(new StaticFileOptions
     FileProvider = new PhysicalFileProvider(webRootPath)
 });
 
-// Swagger - Development only
+// Swagger
+// Development only
 if (app.Environment.IsDevelopment())
 {
     app.UseSwagger();
     app.UseSwaggerUI();
 }
 
+// Routing
 app.UseRouting();
 
-// CORS
+// CORS must run before middleware that may short-circuit requests.
 app.UseCors("AngularPolicy");
 
 // Redis Rate Limiting
@@ -204,6 +205,15 @@ app.UseAuthorization();
 
 // Controllers
 app.MapControllers();
+
+// Root API endpoint
+app.MapGet("/", () => Results.Ok(new
+{
+    application = "ShopSphere API",
+    status = "Running",
+    message = "Welcome to ShopSphere API",
+    documentation = "/swagger"
+}));
 
 // Initialize Database Indexes
 using (var scope = app.Services.CreateScope())

@@ -15,9 +15,7 @@ using IStripeClient = Stripe.IStripeClient;
 
 var builder = WebApplication.CreateBuilder(args);
 
-// Environment variables are loaded automatically.
- 
-/// Controllers
+// Controllers
 builder.Services.AddControllers();
 
 // MongoDB
@@ -34,26 +32,19 @@ builder.Services.AddScoped<PaymentService>();
 builder.Services.AddSingleton<RedisService>();
 
 // Stripe Configuration
-var stripeSecretKey =
-    builder.Configuration["Stripe:SecretKey"];
+var stripeSecretKey = builder.Configuration["Stripe:SecretKey"];
 
 if (string.IsNullOrWhiteSpace(stripeSecretKey))
 {
     throw new InvalidOperationException(
-        "Stripe:SecretKey is missing. " +
-        "Configure Stripe__SecretKey in environment variables.");
+        "Stripe:SecretKey is missing. Configure Stripe__SecretKey in environment variables.");
 }
 
-if (!stripeSecretKey.StartsWith(
-        "sk_test_",
-        StringComparison.Ordinal) &&
-    !stripeSecretKey.StartsWith(
-        "sk_live_",
-        StringComparison.Ordinal))
+if (!stripeSecretKey.StartsWith("sk_test_", StringComparison.Ordinal) &&
+    !stripeSecretKey.StartsWith("sk_live_", StringComparison.Ordinal))
 {
     throw new InvalidOperationException(
-        "Invalid Stripe secret key. " +
-        "The backend requires a key beginning with sk_test_ or sk_live_.");
+        "Invalid Stripe secret key. The backend requires a key beginning with sk_test_ or sk_live_.");
 }
 
 builder.Services.AddSingleton<IStripeClient>(
@@ -64,19 +55,12 @@ builder.Services.AddProblemDetails();
 builder.Services.AddExceptionHandler<GlobalExceptionHandler>();
 
 // Password Hashing
-builder.Services.AddScoped<
-    IPasswordHasher<User>,
-    PasswordHasher<User>>();
+builder.Services.AddScoped<IPasswordHasher<User>, PasswordHasher<User>>();
 
 // JWT Authentication
-var jwtSecret =
-    builder.Configuration["Jwt:Secret"];
-
-var jwtIssuer =
-    builder.Configuration["Jwt:Issuer"];
-
-var jwtAudience =
-    builder.Configuration["Jwt:Audience"];
+var jwtSecret = builder.Configuration["Jwt:Secret"];
+var jwtIssuer = builder.Configuration["Jwt:Issuer"];
+var jwtAudience = builder.Configuration["Jwt:Audience"];
 
 if (string.IsNullOrWhiteSpace(jwtSecret))
 {
@@ -108,34 +92,28 @@ builder.Services
     .AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
     .AddJwtBearer(options =>
     {
-        options.TokenValidationParameters =
-            new TokenValidationParameters
-            {
-                ValidateIssuer = true,
-                ValidIssuer = jwtIssuer,
+        options.TokenValidationParameters = new TokenValidationParameters
+        {
+            ValidateIssuer = true,
+            ValidIssuer = jwtIssuer,
 
-                ValidateAudience = true,
-                ValidAudience = jwtAudience,
+            ValidateAudience = true,
+            ValidAudience = jwtAudience,
 
-                ValidateIssuerSigningKey = true,
-                IssuerSigningKey =
-                    new SymmetricSecurityKey(keyBytes),
+            ValidateIssuerSigningKey = true,
+            IssuerSigningKey = new SymmetricSecurityKey(keyBytes),
 
-                ValidateLifetime = true,
-                ClockSkew = TimeSpan.FromSeconds(30),
+            ValidateLifetime = true,
+            ClockSkew = TimeSpan.FromSeconds(30),
 
-                NameClaimType =
-                    System.Security.Claims.ClaimTypes.Name,
-
-                RoleClaimType =
-                    System.Security.Claims.ClaimTypes.Role
-            };
+            NameClaimType = System.Security.Claims.ClaimTypes.Name,
+            RoleClaimType = System.Security.Claims.ClaimTypes.Role
+        };
     });
 
 builder.Services.AddAuthorization();
 
 // CORS Configuration
-// Supports Vercel deployment and local Angular development.
 var allowedOrigins = builder.Configuration
     .GetSection("Cors:AllowedOrigins")
     .Get<string[]>();
@@ -182,8 +160,7 @@ app.UseStaticFiles(new StaticFileOptions
     FileProvider = new PhysicalFileProvider(webRootPath)
 });
 
-// Swagger
-// Development only
+// Swagger - Development only
 if (app.Environment.IsDevelopment())
 {
     app.UseSwagger();
@@ -193,7 +170,7 @@ if (app.Environment.IsDevelopment())
 // Routing
 app.UseRouting();
 
-// CORS must run before middleware that may short-circuit requests.
+// CORS
 app.UseCors("AngularPolicy");
 
 // Redis Rate Limiting

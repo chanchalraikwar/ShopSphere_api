@@ -114,3 +114,7 @@
 /Users/chanchalraikwar/Projects/ShopSphere/backend/ShopSphere.Api/obj/Debug/net10.0/ShopSphere.Api.pdb
 /Users/chanchalraikwar/Projects/ShopSphere/backend/ShopSphere.Api/obj/Debug/net10.0/ShopSphere.Api.genruntimeconfig.cache
 /Users/chanchalraikwar/Projects/ShopSphere/backend/ShopSphere.Api/obj/Debug/net10.0/ref/ShopSphere.Api.dll
+/Users/chanchalraikwar/Projects/ShopSphere/backend/ShopSphere.Api/bin/Debug/net10.0/MailKit.dll
+/Users/chanchalraikwar/Projects/ShopSphere/backend/ShopSphere.Api/bin/Debug/net10.0/RabbitMQ.Client.dll
+/Users/chanchalraikwar/Projects/ShopSphere/backend/ShopSphere.Api/bin/Debug/net10.0/BouncyCastle.Cryptography.dll
+/Users/chanchalraikwar/Projects/ShopSphere/backend/ShopSphere.Api/bin/Debug/net10.0/MimeKit.dll

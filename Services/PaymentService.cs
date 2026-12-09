@@ -1,6 +1,7 @@
 
 using MongoDB.Driver;
 using ShopSphere.Api.Data;
+using ShopSphere.Api.Data.Models;
 using ShopSphere.Api.Models;
 using Stripe;
 using Stripe.Checkout;
@@ -14,6 +15,7 @@ public class PaymentService
     private readonly IMongoCollection<Order> _orders;
     private readonly IMongoCollection<ShopProduct> _products;
     private readonly IMongoCollection<ProcessedStripeEvent> _stripeEvents;
+    private readonly IMongoCollection<EmailOutboxMessage> _emailOutbox;
     private readonly IStripeClient _stripeClient;
     private readonly IConfiguration _configuration;
 
@@ -30,6 +32,10 @@ public class PaymentService
         _stripeEvents =
             context.Database.GetCollection<ProcessedStripeEvent>(
                 "ProcessedStripeEvents");
+
+        _emailOutbox =
+            context.Database.GetCollection<EmailOutboxMessage>(
+                "EmailOutbox");
 
         _stripeClient = stripeClient;
         _configuration = configuration;
@@ -181,9 +187,13 @@ public class PaymentService
         Event stripeEvent,
         CancellationToken cancellationToken = default)
     {
-        if (string.IsNullOrWhiteSpace(stripeEvent.Id))
+        var stripeEventId = stripeEvent.Id;
+
+        if (string.IsNullOrWhiteSpace(stripeEventId))
+        {
             throw new InvalidOperationException(
                 "Stripe event ID is missing.");
+        }
 
         try
         {
@@ -193,13 +203,13 @@ public class PaymentService
             return await mongoSession.WithTransactionAsync(
                 async (transaction, transactionToken) =>
                 {
-                    // Insert the event in the same transaction as its
-                    // corresponding order/payment operation.
+                    // Record the Stripe event in the same transaction
+                    // as the order update and email outbox insertion.
                     await _stripeEvents.InsertOneAsync(
                         transaction,
                         new ProcessedStripeEvent
                         {
-                            EventId = stripeEvent.Id,
+                            EventId = stripeEventId,
                             EventType = stripeEvent.Type,
                             ProcessedAtUtc = DateTime.UtcNow
                         },
@@ -216,6 +226,8 @@ public class PaymentService
                             await ProcessPaymentSuccessfulAsync(
                                 transaction,
                                 session,
+                                stripeEventId,
+                                stripeEvent.Type,
                                 transactionToken);
 
                             break;
@@ -230,7 +242,7 @@ public class PaymentService
                             break;
 
                         default:
-                            // Record unsupported event types too.
+                            // Unsupported event types are recorded too.
                             break;
                     }
 
@@ -241,18 +253,20 @@ public class PaymentService
         catch (MongoWriteException ex)
             when (ex.WriteError?.Category == ServerErrorCategory.DuplicateKey)
         {
-            // The event was already committed by an earlier delivery.
+            // The Stripe event was already committed.
             return false;
         }
     }
 
     // =========================================================
-    // PAYMENT SUCCESS
+    // PAYMENT SUCCESS + TRANSACTIONAL EMAIL OUTBOX
     // =========================================================
 
     private async Task ProcessPaymentSuccessfulAsync(
         IClientSessionHandle transaction,
         Session session,
+        string stripeEventId,
+        string stripeEventType,
         CancellationToken cancellationToken)
     {
         // A completed Checkout Session can still be unpaid when an
@@ -307,8 +321,8 @@ public class PaymentService
                 "Stripe payment amount does not match the order.");
         }
 
-        // A second, distinct success event for an already-paid order
-        // must not apply the payment transition again.
+        // A second success event for an already-paid order must not
+        // create another confirmation email.
         if (order.PaymentStatus == "Paid")
             return;
 
@@ -319,12 +333,21 @@ public class PaymentService
                 "The order is no longer eligible for payment.");
         }
 
+        if (string.IsNullOrWhiteSpace(order.Email))
+        {
+            throw new InvalidOperationException(
+                "The order does not have a customer email address.");
+        }
+
+        var paidAtUtc = DateTime.UtcNow;
+
+        // 1. Mark the order as paid.
         var update = Builders<Order>.Update
             .Set(x => x.PaymentStatus, "Paid")
             .Set(x => x.Status, "Processing")
             .Set(x => x.StripePaymentIntentId, session.PaymentIntentId)
-            .Set(x => x.PaidAtUtc, DateTime.UtcNow)
-            .Set(x => x.UpdatedAtUtc, DateTime.UtcNow);
+            .Set(x => x.PaidAtUtc, paidAtUtc)
+            .Set(x => x.UpdatedAtUtc, paidAtUtc);
 
         var result = await _orders.UpdateOneAsync(
             transaction,
@@ -340,6 +363,30 @@ public class PaymentService
             throw new InvalidOperationException(
                 "The order changed while payment was being processed.");
         }
+
+        // 2. Insert the email notification into MongoDB.
+        // This is part of the SAME transaction as the order update.
+        var outboxMessage = new EmailOutboxMessage
+        {
+            EventId = stripeEventId,
+            EventType = stripeEventType,
+
+            OrderId = orderId,
+            CustomerEmail = order.Email,
+            CustomerName = order.CustomerName,
+
+            OrderTotal = order.Total,
+            Currency = "CAD",
+
+            CreatedAtUtc = paidAtUtc,
+            Status = "Pending",
+            RetryCount = 0
+        };
+
+        await _emailOutbox.InsertOneAsync(
+            transaction,
+            outboxMessage,
+            cancellationToken: cancellationToken);
     }
 
     // =========================================================

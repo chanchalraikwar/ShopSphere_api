@@ -1,12 +1,11 @@
 
+using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
-
 using MongoDB.Bson;
 using MongoDB.Driver;
 using StackExchange.Redis;
-
 using ShopSphere.Api.Data;
 using ShopSphere.Api.DTOs;
 using ShopSphere.Api.Models;
@@ -17,6 +16,7 @@ public class ProductService
 {
     private readonly IMongoCollection<Product> _products;
     private readonly RedisService _redisService;
+    private readonly ILogger<ProductService> _logger;
 
     private const string CacheVersionKey =
         "shopsphere:products:version";
@@ -24,18 +24,22 @@ public class ProductService
     private static readonly TimeSpan CacheDuration =
         TimeSpan.FromMinutes(5);
 
+    private static readonly TimeSpan RedisOperationTimeout =
+        TimeSpan.FromMilliseconds(500);
+
     public ProductService(
         MongoDbContext context,
-        RedisService redisService)
+        RedisService redisService,
+        ILogger<ProductService> logger)
     {
         _products = context.Database
             .GetCollection<Product>("Products");
 
         _redisService = redisService;
+        _logger = logger;
     }
 
     // GET ALL PRODUCTS WITH REDIS CACHING
-
     public async Task<(List<Product> Items, long Total)> GetProductsAsync(
         string? search,
         string? category,
@@ -43,9 +47,13 @@ public class ProductService
         decimal? maxPrice,
         string? sortBy,
         int page,
-        int pageSize)
+        int pageSize,
+        CancellationToken cancellationToken = default)
     {
-        var version = await GetCacheVersionAsync();
+        var requestTimer = Stopwatch.StartNew();
+
+        var version = "0";
+        var canUseRedis = _redisService.IsConnected;
 
         var cacheKey = BuildProductListCacheKey(
             version,
@@ -57,40 +65,80 @@ public class ProductService
             page,
             pageSize);
 
-        // 1. Check Redis cache
-        try
+        // 1. Check Redis cache only when connected.
+        if (canUseRedis)
         {
-            var cachedData = await _redisService.Database
-                .StringGetAsync(cacheKey);
+            var cacheTimer = Stopwatch.StartNew();
 
-            if (!cachedData.IsNull)
+            try
             {
-                var cachedResult =
-                    JsonSerializer.Deserialize<ProductListCacheEntry>(
-                        cachedData.ToString());
+                var cachedVersion = await _redisService.Database
+                    .StringGetAsync(CacheVersionKey)
+                    .WaitAsync(
+                        RedisOperationTimeout,
+                        cancellationToken);
 
-                if (cachedResult != null)
+                version = cachedVersion.IsNull
+                    ? "0"
+                    : cachedVersion.ToString();
+
+                cacheKey = BuildProductListCacheKey(
+                    version,
+                    search,
+                    category,
+                    minPrice,
+                    maxPrice,
+                    sortBy,
+                    page,
+                    pageSize);
+
+                var cachedData = await _redisService.Database
+                    .StringGetAsync(cacheKey)
+                    .WaitAsync(
+                        RedisOperationTimeout,
+                        cancellationToken);
+
+                if (!cachedData.IsNull)
+                {
+                    var cachedResult =
+                        JsonSerializer.Deserialize<ProductListCacheEntry>(
+                            cachedData.ToString());
+
+                    if (cachedResult != null)
+                    {
+                        _logger.LogInformation(
+                            "REDIS CACHE HIT. Duration={ElapsedMs}ms",
+                            cacheTimer.ElapsedMilliseconds);
+
+                        return (
+                            cachedResult.Items,
+                            cachedResult.Total);
+                    }
+                }
+
+                _logger.LogInformation(
+                    "REDIS CACHE MISS. Duration={ElapsedMs}ms",
+                    cacheTimer.ElapsedMilliseconds);
+            }
+            catch (Exception ex) when (
+                ex is RedisException or
+                TimeoutException or
+                JsonException)
             {
-                 Console.WriteLine("REDIS CACHE HIT: Product list");
+                canUseRedis = false;
 
-            return (
-                    cachedResult.Items,
-                    cachedResult.Total
-                 );
-}
+                _logger.LogWarning(
+                    ex,
+                    "Redis cache lookup failed. Continuing with MongoDB.");
             }
         }
-        catch (RedisException)
+        else
         {
-            // Redis unavailable: continue with MongoDB.
-        }
-        catch (JsonException)
-        {
-            // Invalid cache data: continue with MongoDB.
+            _logger.LogWarning(
+                "Redis is disconnected. Skipping product cache.");
         }
 
-        // 2. Cache miss: query MongoDB
-
+        // 2. Build MongoDB filter.
         var builder = Builders<Product>.Filter;
 
         var filter = builder.Eq(
@@ -100,7 +148,7 @@ public class ProductService
         if (!string.IsNullOrWhiteSpace(search))
         {
             var pattern = new BsonRegularExpression(
-                System.Text.RegularExpressions.Regex.Escape(search),
+                System.Text.RegularExpressions.Regex.Escape(search.Trim()),
                 "i");
 
             filter &= builder.Regex(
@@ -113,20 +161,25 @@ public class ProductService
             filter &= builder.Regex(
                 p => p.Category,
                 new BsonRegularExpression(
-                    $"^{System.Text.RegularExpressions.Regex.Escape(category)}$",
+                    $"^{System.Text.RegularExpressions.Regex.Escape(category.Trim())}$",
                     "i"));
         }
 
         if (minPrice.HasValue)
+        {
             filter &= builder.Gte(
                 p => p.Price,
                 minPrice.Value);
+        }
 
         if (maxPrice.HasValue)
+        {
             filter &= builder.Lte(
                 p => p.Price,
                 maxPrice.Value);
+        }
 
+        // 3. Sorting.
         var sort = sortBy?.ToLowerInvariant() switch
         {
             "price-asc" =>
@@ -144,93 +197,159 @@ public class ProductService
             _ =>
                 Builders<Product>.Sort.Descending(p => p.CreatedAt)
         };
-        Console.WriteLine("REDIS CACHE MISS: Querying MongoDB");
-        var total = await _products.CountDocumentsAsync(filter);
 
-        var items = await _products
+        // Avoid integer overflow when calculating pagination offset.
+        var skip = (int)Math.Min(
+            ((long)page - 1) * pageSize,
+            int.MaxValue);
+
+        // 4. Execute MongoDB operations concurrently.
+        var mongoTimer = Stopwatch.StartNew();
+
+        var countTask = _products.CountDocumentsAsync(
+            filter,
+            cancellationToken: cancellationToken);
+
+        var productsTask = _products
             .Find(filter)
             .Sort(sort)
-            .Skip((page - 1) * pageSize)
+            .Skip(skip)
             .Limit(pageSize)
-            .ToListAsync();
+            .ToListAsync(cancellationToken);
 
-        // 3. Save MongoDB result in Redis
+        await Task.WhenAll(countTask, productsTask);
 
-        var cacheEntry = new ProductListCacheEntry
+        var total = await countTask;
+        var items = await productsTask;
+
+        mongoTimer.Stop();
+
+        _logger.LogInformation(
+            "MongoDB product query completed. Count={Total}, Returned={Returned}, Duration={ElapsedMs}ms",
+            total,
+            items.Count,
+            mongoTimer.ElapsedMilliseconds);
+
+        // 5. Save the result in Redis.
+        if (canUseRedis && _redisService.IsConnected)
         {
-            Items = items,
-            Total = total
-        };
+            try
+            {
+                var cacheEntry = new ProductListCacheEntry
+                {
+                    Items = items,
+                    Total = total
+                };
 
-        try
-        {
-            await _redisService.Database.StringSetAsync(
-                cacheKey,
-                JsonSerializer.Serialize(cacheEntry),
-                CacheDuration);
+                await _redisService.Database
+                    .StringSetAsync(
+                        cacheKey,
+                        JsonSerializer.Serialize(cacheEntry),
+                        CacheDuration)
+                    .WaitAsync(
+                        RedisOperationTimeout,
+                        cancellationToken);
+            }
+            catch (Exception ex) when (
+                ex is RedisException or TimeoutException)
+            {
+                _logger.LogWarning(
+                    ex,
+                    "Could not cache product list in Redis.");
+            }
         }
-        catch (RedisException)
-        {
-            // Return MongoDB result even if caching fails.
-        }
+
+        _logger.LogInformation(
+            "GetProductsAsync completed. TotalDuration={ElapsedMs}ms",
+            requestTimer.ElapsedMilliseconds);
 
         return (items, total);
     }
 
     // GET PRODUCT BY ID WITH REDIS CACHING
-
-    public async Task<Product?> GetByIdAsync(string id)
+    public async Task<Product?> GetByIdAsync(
+        string id,
+        CancellationToken cancellationToken = default)
     {
         if (!ObjectId.TryParse(id, out _))
             return null;
 
-        var version = await GetCacheVersionAsync();
+        var version = "0";
+        var canUseRedis = _redisService.IsConnected;
 
-        var cacheKey =
-            $"shopsphere:products:v{version}:product:{id}";
+        var cacheKey = $"shopsphere:products:v{version}:product:{id}";
 
-        // Check Redis first
-        try
-        {
-            var cachedData = await _redisService.Database
-                .StringGetAsync(cacheKey);
-
-            if (!cachedData.IsNull)
-            {
-                var cachedProduct =
-                    JsonSerializer.Deserialize<Product>(
-                        cachedData.ToString());
-
-                if (cachedProduct != null)
-                    return cachedProduct;
-            }
-        }
-        catch (RedisException)
-        {
-            // Continue with MongoDB.
-        }
-        catch (JsonException)
-        {
-            // Invalid cache data: continue with MongoDB.
-        }
-
-        // Cache miss: query MongoDB
-        var product = await _products
-            .Find(p => p.Id == id && p.IsActive)
-            .FirstOrDefaultAsync();
-
-        if (product != null)
+        if (canUseRedis)
         {
             try
             {
-                await _redisService.Database.StringSetAsync(
-                    cacheKey,
-                    JsonSerializer.Serialize(product),
-                    CacheDuration);
+                var cachedVersion = await _redisService.Database
+                    .StringGetAsync(CacheVersionKey)
+                    .WaitAsync(
+                        RedisOperationTimeout,
+                        cancellationToken);
+
+                version = cachedVersion.IsNull
+                    ? "0"
+                    : cachedVersion.ToString();
+
+                cacheKey = $"shopsphere:products:v{version}:product:{id}";
+
+                var cachedData = await _redisService.Database
+                    .StringGetAsync(cacheKey)
+                    .WaitAsync(
+                        RedisOperationTimeout,
+                        cancellationToken);
+
+                if (!cachedData.IsNull)
+                {
+                    var cachedProduct =
+                        JsonSerializer.Deserialize<Product>(
+                            cachedData.ToString());
+
+                    if (cachedProduct != null)
+                        return cachedProduct;
+                }
             }
-            catch (RedisException)
+            catch (Exception ex) when (
+                ex is RedisException or
+                TimeoutException or
+                JsonException)
             {
-                // Return MongoDB result.
+                canUseRedis = false;
+
+                _logger.LogWarning(
+                    ex,
+                    "Redis product lookup failed. Using MongoDB.");
+            }
+        }
+
+        // MongoDB fallback.
+        var product = await _products
+            .Find(p => p.Id == id && p.IsActive)
+            .FirstOrDefaultAsync(cancellationToken);
+
+        if (product != null &&
+            canUseRedis &&
+            _redisService.IsConnected)
+        {
+            try
+            {
+                await _redisService.Database
+                    .StringSetAsync(
+                        cacheKey,
+                        JsonSerializer.Serialize(product),
+                        CacheDuration)
+                    .WaitAsync(
+                        RedisOperationTimeout,
+                        cancellationToken);
+            }
+            catch (Exception ex) when (
+                ex is RedisException or TimeoutException)
+            {
+                _logger.LogWarning(
+                    ex,
+                    "Could not cache individual product.");
             }
         }
 
@@ -238,7 +357,6 @@ public class ProductService
     }
 
     // CREATE PRODUCT
-
     public async Task<Product> CreateAsync(CreateProductDto dto)
     {
         var product = new Product
@@ -261,7 +379,6 @@ public class ProductService
     }
 
     // UPDATE PRODUCT
-
     public async Task<Product?> UpdateAsync(
         string id,
         UpdateProductDto dto)
@@ -295,7 +412,6 @@ public class ProductService
     }
 
     // DELETE PRODUCT (SOFT DELETE)
-
     public async Task<bool> DeleteAsync(string id)
     {
         if (!ObjectId.TryParse(id, out _))
@@ -317,41 +433,28 @@ public class ProductService
         return result.ModifiedCount > 0;
     }
 
-    // GET CACHE VERSION
-
-    private async Task<string> GetCacheVersionAsync()
-    {
-        try
-        {
-            var version = await _redisService.Database
-                .StringGetAsync(CacheVersionKey);
-
-            return version.IsNull ? "0" : version.ToString();
-        }
-        catch (RedisException)
-        {
-            return "0";
-        }
-    }
-
-    // INVALIDATE ALL PRODUCT CACHE ENTRIES
-
+    // INVALIDATE PRODUCT CACHE
     private async Task InvalidateProductCacheAsync()
     {
+        if (!_redisService.IsConnected)
+            return;
+
         try
         {
             await _redisService.Database
-                .StringIncrementAsync(CacheVersionKey);
+                .StringIncrementAsync(CacheVersionKey)
+                .WaitAsync(RedisOperationTimeout);
         }
-        catch (RedisException)
+        catch (Exception ex) when (
+            ex is RedisException or TimeoutException)
         {
-            // MongoDB operation has succeeded.
-            // Existing cache entries will expire after five minutes.
+            _logger.LogWarning(
+                ex,
+                "Product cache invalidation failed. Existing entries will expire.");
         }
     }
 
-    // GENERATE UNIQUE CACHE KEY FOR EACH QUERY
-
+    // GENERATE UNIQUE CACHE KEY
     private static string BuildProductListCacheKey(
         string version,
         string? search,
@@ -381,7 +484,6 @@ public class ProductService
     }
 
     // CACHE MODEL
-
     private sealed class ProductListCacheEntry
     {
         public ProductListCacheEntry()
@@ -392,5 +494,4 @@ public class ProductService
 
         public long Total { get; set; }
     }
-    
 }

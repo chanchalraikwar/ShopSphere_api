@@ -1,6 +1,6 @@
 
+using System.Threading;
 using StackExchange.Redis;
-
 using ShopSphere.Api.Data;
 
 namespace ShopSphere.Api.Middleware;
@@ -10,6 +10,10 @@ public class RedisRateLimitingMiddleware
     private readonly RequestDelegate _next;
     private readonly RedisService _redis;
     private readonly ILogger<RedisRateLimitingMiddleware> _logger;
+
+    private const int RedisRetryCooldownSeconds = 15;
+
+    private long _redisUnavailableUntilUtcTicks;
 
     private const string Script = """
         local key = KEYS[1]
@@ -59,6 +63,25 @@ public class RedisRateLimitingMiddleware
             return;
         }
 
+        // Skip Redis temporarily after a connection failure.
+        if (IsRedisCoolingDown())
+        {
+            await _next(context);
+            return;
+        }
+
+        // Check connection state before executing Redis commands.
+        if (!_redis.IsConnected)
+        {
+            MarkRedisUnavailable();
+
+            _logger.LogWarning(
+                "Redis is disconnected. Temporarily bypassing rate limiting.");
+
+            await _next(context);
+            return;
+        }
+
         var (name, limit) = policy.Value;
         var window = TimeSpan.FromMinutes(1);
 
@@ -87,6 +110,11 @@ public class RedisRateLimitingMiddleware
             var allowed = (long)result[0] == 1;
             var count = (long)result[1];
             var retryMs = (long)result[2];
+
+            // Redis is responding successfully.
+            Interlocked.Exchange(
+                ref _redisUnavailableUntilUtcTicks,
+                0);
 
             context.Response.Headers["X-RateLimit-Limit"] =
                 limit.ToString();
@@ -119,13 +147,34 @@ public class RedisRateLimitingMiddleware
         }
         catch (RedisException ex)
         {
-            // Fail open: keep the API available if Redis is down.
+            MarkRedisUnavailable();
+
             _logger.LogWarning(
                 ex,
-                "Redis rate limiter unavailable. Allowing request.");
+                "Redis rate limiter unavailable. Bypassing Redis for {Seconds} seconds.",
+                RedisRetryCooldownSeconds);
         }
 
+        // Fail open: keep the API available if Redis is unavailable.
         await _next(context);
+    }
+
+    private void MarkRedisUnavailable()
+    {
+        var retryAt = DateTime.UtcNow
+            .AddSeconds(RedisRetryCooldownSeconds)
+            .Ticks;
+
+        Interlocked.Exchange(
+            ref _redisUnavailableUntilUtcTicks,
+            retryAt);
+    }
+
+    private bool IsRedisCoolingDown()
+    {
+        return Interlocked.Read(
+                   ref _redisUnavailableUntilUtcTicks)
+               > DateTime.UtcNow.Ticks;
     }
 
     private static (string Name, int Limit)? GetPolicy(

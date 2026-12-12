@@ -14,10 +14,14 @@ namespace ShopSphere.Api.Controllers;
 public class OrdersController : ControllerBase
 {
     private readonly OrderService _orderService;
+    private readonly PaymentService _paymentService;
 
-    public OrdersController(OrderService orderService)
+    public OrdersController(
+        OrderService orderService,
+        PaymentService paymentService)
     {
         _orderService = orderService;
+        _paymentService = paymentService;
     }
 
     [HttpPost]
@@ -67,7 +71,11 @@ public class OrdersController : ControllerBase
             pageSize,
             HttpContext.RequestAborted);
 
-        return Ok(MapPagedResult(result.Orders, result.TotalCount, page, pageSize));
+        return Ok(MapPagedResult(
+            result.Orders,
+            result.TotalCount,
+            page,
+            pageSize));
     }
 
     [HttpGet("{id}")]
@@ -90,7 +98,11 @@ public class OrdersController : ControllerBase
         return Ok(MapOrder(order));
     }
 
-    // ADMIN: GET /api/orders/admin/all?page=1&pageSize=10
+    // =========================================================
+    // ADMIN: GET ALL ORDERS
+    // GET /api/orders/admin/all?page=1&pageSize=10
+    // =========================================================
+
     [HttpGet("admin/all")]
     [Authorize(Roles = "Admin")]
     public async Task<IActionResult> GetAllOrders(
@@ -102,10 +114,18 @@ public class OrdersController : ControllerBase
             pageSize,
             HttpContext.RequestAborted);
 
-        return Ok(MapPagedResult(result.Orders, result.TotalCount, page, pageSize));
+        return Ok(MapPagedResult(
+            result.Orders,
+            result.TotalCount,
+            page,
+            pageSize));
     }
 
-    // ADMIN: GET /api/orders/admin/search?q=customer@example.com
+    // =========================================================
+    // ADMIN: SEARCH ORDERS
+    // GET /api/orders/admin/search?q=customer@example.com
+    // =========================================================
+
     [HttpGet("admin/search")]
     [Authorize(Roles = "Admin")]
     public async Task<IActionResult> SearchOrders(
@@ -133,13 +153,42 @@ public class OrdersController : ControllerBase
         }
     }
 
-    // ADMIN: PUT /api/orders/admin/{id}/status
+    // =========================================================
+    // ADMIN: GET ORDER DETAILS
+    // GET /api/orders/admin/{id}
+    // =========================================================
+
+    [HttpGet("admin/{id}")]
+    [Authorize(Roles = "Admin")]
+    public async Task<IActionResult> GetAdminOrder(string id)
+    {
+        var order = await _orderService.GetAdminOrderAsync(
+            id,
+            HttpContext.RequestAborted);
+
+        if (order is null)
+            return NotFound(new { message = "Order not found." });
+
+        return Ok(MapOrder(order));
+    }
+
+    // =========================================================
+    // ADMIN: UPDATE ORDER STATUS
+    // PUT /api/orders/admin/{id}/status
+    // =========================================================
+
     [HttpPut("admin/{id}/status")]
     [Authorize(Roles = "Admin")]
     public async Task<IActionResult> UpdateOrderStatus(
         string id,
         [FromBody] UpdateOrderStatusRequest request)
     {
+        if (request is null ||
+            string.IsNullOrWhiteSpace(request.Status))
+        {
+            return BadRequest(new { message = "Order status is required." });
+        }
+
         try
         {
             var order = await _orderService.UpdateOrderStatusAsync(
@@ -157,6 +206,39 @@ public class OrdersController : ControllerBase
             return Conflict(new { message = ex.Message });
         }
     }
+
+    // =========================================================
+    // ADMIN: CANCEL ORDER
+    // POST /api/orders/admin/{id}/cancel
+    // =========================================================
+
+    [HttpPost("admin/{id}/cancel")]
+    [Authorize(Roles = "Admin")]
+    public async Task<IActionResult> CancelOrder(
+        string id,
+        [FromBody] CancelOrderRequest request)
+    {
+        if (request is null)
+            return BadRequest(new { message = "Cancellation request is required." });
+
+        try
+        {
+            var order = await _paymentService.CancelOrderAsync(
+                id,
+                request.Reason,
+                HttpContext.RequestAborted);
+
+            return Ok(MapOrder(order));
+        }
+        catch (InvalidOperationException ex)
+        {
+            return Conflict(new { message = ex.Message });
+        }
+    }
+
+    // =========================================================
+    // RESPONSE MAPPING
+    // =========================================================
 
     private static object MapPagedResult(
         List<Order> orders,
@@ -183,6 +265,7 @@ public class OrdersController : ControllerBase
         return new OrderResponse
         {
             Id = order.Id ?? string.Empty,
+
             CustomerName = order.CustomerName,
             Email = order.Email,
 
@@ -211,8 +294,15 @@ public class OrdersController : ControllerBase
             ShippingCost = order.ShippingCost,
             Tax = order.Tax,
             Total = order.Total,
+
             Status = order.Status,
             PaymentStatus = order.PaymentStatus,
+
+            StripeRefundId = order.StripeRefundId,
+            RefundedAtUtc = order.RefundedAtUtc,
+            CancellationReason = order.CancellationReason,
+            CancellationStartedAtUtc = order.CancellationStartedAtUtc,
+
             CreatedAtUtc = order.CreatedAtUtc,
             UpdatedAtUtc = order.UpdatedAtUtc
         };

@@ -238,6 +238,20 @@ public class OrderService
             .FirstOrDefaultAsync(cancellationToken);
     }
 
+    // ADMIN: Get an order by ID without customer ownership filtering.
+    // Access must be restricted by the Admin-authorized controller endpoint.
+    public async Task<Order?> GetAdminOrderAsync(
+        string orderId,
+        CancellationToken cancellationToken = default)
+    {
+        if (!ObjectId.TryParse(orderId, out _))
+            return null;
+
+        return await _orders
+            .Find(order => order.Id == orderId)
+            .FirstOrDefaultAsync(cancellationToken);
+    }
+
     // ADMIN: Get all orders with pagination.
     public async Task<(List<Order> Orders, long TotalCount)>
         GetAllOrdersAsync(

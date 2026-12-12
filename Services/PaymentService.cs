@@ -180,6 +180,414 @@ public class PaymentService
     }
 
     // =========================================================
+    // ADMIN: CANCEL ORDER
+    // =========================================================
+
+    public async Task<Order> CancelOrderAsync(
+        string orderId,
+        string? reason,
+        CancellationToken cancellationToken = default)
+    {
+        if (!MongoDB.Bson.ObjectId.TryParse(orderId, out _))
+            throw new InvalidOperationException("Invalid order ID.");
+
+        var order = await _orders
+            .Find(x => x.Id == orderId)
+            .FirstOrDefaultAsync(cancellationToken);
+
+        if (order is null)
+            throw new InvalidOperationException("Order not found.");
+
+        if (order.Status == "Cancelled")
+            throw new InvalidOperationException(
+                "This order has already been cancelled.");
+
+        if (order.Status == "Shipped" ||
+            order.Status == "Delivered")
+        {
+            throw new InvalidOperationException(
+                "Orders that have been shipped or delivered cannot be cancelled.");
+        }
+
+        var cancellationReason = string.IsNullOrWhiteSpace(reason)
+            ? "Cancelled by administrator."
+            : reason.Trim();
+
+        // Case 1: Unpaid order.
+        // Expire an open Checkout Session before cancelling the order.
+        if (order.Status == "PendingPayment" &&
+            order.PaymentStatus == "Pending")
+        {
+            return await CancelUnpaidOrderAsync(
+                order,
+                cancellationReason,
+                cancellationToken);
+        }
+
+        // Case 2: Paid order being processed.
+        // A retry is allowed when the previous refund attempt was interrupted.
+        if ((order.Status == "Processing" &&
+             order.PaymentStatus == "Paid") ||
+            (order.Status == "CancellationPending" &&
+             order.PaymentStatus == "Paid"))
+        {
+            return await CancelPaidOrderAsync(
+                order,
+                cancellationReason,
+                cancellationToken);
+        }
+
+        throw new InvalidOperationException(
+            $"This order cannot be cancelled. Current status: " +
+            $"{order.Status}, payment status: {order.PaymentStatus}.");
+    }
+
+    private async Task<Order> CancelUnpaidOrderAsync(
+        Order order,
+        string reason,
+        CancellationToken cancellationToken)
+    {
+        // If Stripe has a Checkout Session, make sure it cannot still
+        // be used to complete payment.
+        if (!string.IsNullOrWhiteSpace(order.StripeCheckoutSessionId))
+        {
+            var sessionService = new SessionService(_stripeClient);
+
+            Session stripeSession;
+
+            try
+            {
+                stripeSession = await sessionService.GetAsync(
+                    order.StripeCheckoutSessionId,
+                    cancellationToken: cancellationToken);
+            }
+            catch (StripeException)
+            {
+                throw new InvalidOperationException(
+                    "Unable to verify the Stripe Checkout Session. " +
+                    "The order was not cancelled. Please retry.");
+            }
+
+            if (stripeSession.Status == "complete" &&
+                stripeSession.PaymentStatus == "paid")
+            {
+                throw new InvalidOperationException(
+                    "Payment has already completed. Refresh the order " +
+                    "and retry after payment processing finishes.");
+            }
+
+            if (stripeSession.Status == "complete")
+            {
+                throw new InvalidOperationException(
+                    "The payment session is complete but payment is not " +
+                    "confirmed. The order cannot be cancelled yet.");
+            }
+
+            if (stripeSession.Status == "open")
+            {
+                try
+                {
+                    await sessionService.ExpireAsync(
+                        stripeSession.Id,
+                        cancellationToken: cancellationToken);
+                }
+                catch (StripeException)
+                {
+                    throw new InvalidOperationException(
+                        "Unable to expire the Stripe Checkout Session. " +
+                        "The order was not cancelled. Please retry.");
+                }
+            }
+        }
+
+        using var session = await _client.StartSessionAsync(
+            cancellationToken: cancellationToken);
+
+        return await session.WithTransactionAsync(
+            async (transaction, transactionToken) =>
+            {
+                var currentOrder = await _orders
+                    .Find(
+                        transaction,
+                        x => x.Id == order.Id)
+                    .FirstOrDefaultAsync(transactionToken);
+
+                if (currentOrder is null)
+                    throw new InvalidOperationException("Order not found.");
+
+                if (currentOrder.Status == "Cancelled")
+                    throw new InvalidOperationException(
+                        "This order has already been cancelled.");
+
+                if (currentOrder.Status != "PendingPayment" ||
+                    currentOrder.PaymentStatus != "Pending")
+                {
+                    throw new InvalidOperationException(
+                        "The order changed while cancellation was being processed. " +
+                        "Refresh and try again.");
+                }
+
+                var now = DateTime.UtcNow;
+
+                var update = Builders<Order>.Update
+                    .Set(x => x.Status, "Cancelled")
+                    .Set(x => x.PaymentStatus, "Cancelled")
+                    .Set(x => x.CancellationReason, reason)
+                    .Set(x => x.CancellationStartedAtUtc, now)
+                    .Set(x => x.UpdatedAtUtc, now);
+
+                var result = await _orders.UpdateOneAsync(
+                    transaction,
+                    x => x.Id == order.Id &&
+                         x.Status == "PendingPayment" &&
+                         x.PaymentStatus == "Pending",
+                    update,
+                    cancellationToken: transactionToken);
+
+                if (result.ModifiedCount != 1)
+                {
+                    throw new InvalidOperationException(
+                        "The order changed during cancellation. Refresh and try again.");
+                }
+
+                await RestoreInventoryAsync(
+                    transaction,
+                    currentOrder,
+                    transactionToken);
+
+                return await _orders
+                    .Find(transaction, x => x.Id == order.Id)
+                    .FirstOrDefaultAsync(transactionToken)
+                    ?? throw new InvalidOperationException(
+                        "Unable to retrieve the cancelled order.");
+            },
+            cancellationToken: cancellationToken);
+    }
+
+    private async Task<Order> CancelPaidOrderAsync(
+        Order order,
+        string reason,
+        CancellationToken cancellationToken)
+    {
+        // Reserve the cancellation before calling Stripe.
+        // This prevents shipping or another cancellation from racing
+        // with the refund request.
+        if (order.Status == "Processing" &&
+            order.PaymentStatus == "Paid")
+        {
+            var now = DateTime.UtcNow;
+
+            var reserveUpdate = Builders<Order>.Update
+                .Set(x => x.Status, "CancellationPending")
+                .Set(x => x.CancellationReason, reason)
+                .Set(x => x.CancellationStartedAtUtc, now)
+                .Set(x => x.UpdatedAtUtc, now);
+
+            var reserveResult = await _orders.UpdateOneAsync(
+                x => x.Id == order.Id &&
+                     x.Status == "Processing" &&
+                     x.PaymentStatus == "Paid",
+                reserveUpdate,
+                cancellationToken: cancellationToken);
+
+            if (reserveResult.ModifiedCount != 1)
+            {
+                throw new InvalidOperationException(
+                    "The order changed while cancellation was being started. " +
+                    "Refresh and try again.");
+            }
+        }
+
+        var currentOrder = await _orders
+            .Find(x => x.Id == order.Id)
+            .FirstOrDefaultAsync(cancellationToken);
+
+        if (currentOrder is null)
+            throw new InvalidOperationException("Order not found.");
+
+        if (currentOrder.Status != "CancellationPending" ||
+            currentOrder.PaymentStatus != "Paid")
+        {
+            throw new InvalidOperationException(
+                "The order is not awaiting cancellation.");
+        }
+
+        if (string.IsNullOrWhiteSpace(currentOrder.StripePaymentIntentId))
+        {
+            throw new InvalidOperationException(
+                "The Stripe Payment Intent is missing. " +
+                "The refund cannot be processed automatically.");
+        }
+
+        // The same idempotency key is used for every retry.
+        // Stripe therefore will not create multiple refunds for this order.
+        var refundService = new RefundService(_stripeClient);
+
+        var refundOptions = new RefundCreateOptions
+        {
+            PaymentIntent = currentOrder.StripePaymentIntentId
+        };
+
+        var requestOptions = new RequestOptions
+        {
+            IdempotencyKey = $"shopsphere-order-cancel-{currentOrder.Id}"
+        };
+
+        Refund refund;
+
+        try
+        {
+            refund = await refundService.CreateAsync(
+                refundOptions,
+                requestOptions,
+                cancellationToken);
+        }
+        catch (StripeException)
+        {
+            // Keep CancellationPending. An administrator can retry.
+            // The same idempotency key protects against duplicate refunds.
+            throw new InvalidOperationException(
+                "Stripe could not complete the refund request. " +
+                "The order remains pending cancellation. " +
+                "Please retry the cancellation.");
+        }
+
+        if (string.IsNullOrWhiteSpace(refund.Id))
+        {
+            throw new InvalidOperationException(
+                "Stripe did not return a refund ID. " +
+                "The order remains pending cancellation.");
+        }
+
+        if (refund.Status == "succeeded")
+        {
+            return await FinalizeRefundAsync(
+                currentOrder.Id!,
+                refund.Id,
+                cancellationToken);
+        }
+
+        // Stripe can return a pending refund. Save its ID so the
+        // operation can be reconciled without restoring stock prematurely.
+        if (refund.Status == "pending" ||
+            refund.Status == "requires_action")
+        {
+            await _orders.UpdateOneAsync(
+                x => x.Id == currentOrder.Id &&
+                     x.Status == "CancellationPending" &&
+                     x.PaymentStatus == "Paid",
+                Builders<Order>.Update
+                    .Set(x => x.StripeRefundId, refund.Id)
+                    .Set(x => x.UpdatedAtUtc, DateTime.UtcNow),
+                cancellationToken: cancellationToken);
+
+            return await _orders
+                .Find(x => x.Id == currentOrder.Id)
+                .FirstOrDefaultAsync(cancellationToken)
+                ?? throw new InvalidOperationException(
+                    "Unable to retrieve the order after the refund request.");
+        }
+
+        throw new InvalidOperationException(
+            $"Stripe refund was not successful. Refund status: {refund.Status}. " +
+            "The order remains pending cancellation.");
+    }
+
+    private async Task<Order> FinalizeRefundAsync(
+        string orderId,
+        string refundId,
+        CancellationToken cancellationToken)
+    {
+        using var session = await _client.StartSessionAsync(
+            cancellationToken: cancellationToken);
+
+        return await session.WithTransactionAsync(
+            async (transaction, transactionToken) =>
+            {
+                var order = await _orders
+                    .Find(transaction, x => x.Id == orderId)
+                    .FirstOrDefaultAsync(transactionToken);
+
+                if (order is null)
+                    throw new InvalidOperationException("Order not found.");
+
+                // A completed refund must never restore stock twice.
+                if (order.Status == "Cancelled" &&
+                    order.PaymentStatus == "Refunded")
+                {
+                    return order;
+                }
+
+                if (order.Status != "CancellationPending" ||
+                    order.PaymentStatus != "Paid")
+                {
+                    throw new InvalidOperationException(
+                        "The order is not in the expected refund state.");
+                }
+
+                var now = DateTime.UtcNow;
+
+                var update = Builders<Order>.Update
+                    .Set(x => x.Status, "Cancelled")
+                    .Set(x => x.PaymentStatus, "Refunded")
+                    .Set(x => x.StripeRefundId, refundId)
+                    .Set(x => x.RefundedAtUtc, now)
+                    .Set(x => x.UpdatedAtUtc, now);
+
+                var result = await _orders.UpdateOneAsync(
+                    transaction,
+                    x => x.Id == orderId &&
+                         x.Status == "CancellationPending" &&
+                         x.PaymentStatus == "Paid",
+                    update,
+                    cancellationToken: transactionToken);
+
+                if (result.ModifiedCount != 1)
+                {
+                    throw new InvalidOperationException(
+                        "The order changed while the refund was being finalized.");
+                }
+
+                await RestoreInventoryAsync(
+                    transaction,
+                    order,
+                    transactionToken);
+
+                return await _orders
+                    .Find(transaction, x => x.Id == orderId)
+                    .FirstOrDefaultAsync(transactionToken)
+                    ?? throw new InvalidOperationException(
+                        "Unable to retrieve the refunded order.");
+            },
+            cancellationToken: cancellationToken);
+    }
+
+    // Restore each product's inventory only inside the transaction
+    // that successfully changes the order to its final cancelled state.
+    private async Task RestoreInventoryAsync(
+        IClientSessionHandle transaction,
+        Order order,
+        CancellationToken cancellationToken)
+    {
+        foreach (var item in order.Items)
+        {
+            var stockResult = await _products.UpdateOneAsync(
+                transaction,
+                x => x.Id == item.ProductId,
+                Builders<ShopProduct>.Update
+                    .Inc(x => x.StockQuantity, item.Quantity)
+                    .Set(x => x.UpdatedAt, DateTime.UtcNow),
+                cancellationToken: cancellationToken);
+
+            if (stockResult.ModifiedCount != 1)
+            {
+                throw new InvalidOperationException(
+                    $"Unable to restore inventory for product {item.ProductId}.");
+            }
+        }
+    }
+
+    // =========================================================
     // PROCESS STRIPE WEBHOOK - IDEMPOTENT
     // =========================================================
 
@@ -203,8 +611,6 @@ public class PaymentService
             return await mongoSession.WithTransactionAsync(
                 async (transaction, transactionToken) =>
                 {
-                    // Record the Stripe event in the same transaction
-                    // as the order update and email outbox insertion.
                     await _stripeEvents.InsertOneAsync(
                         transaction,
                         new ProcessedStripeEvent
@@ -253,7 +659,6 @@ public class PaymentService
         catch (MongoWriteException ex)
             when (ex.WriteError?.Category == ServerErrorCategory.DuplicateKey)
         {
-            // The Stripe event was already committed.
             return false;
         }
     }
@@ -269,8 +674,6 @@ public class PaymentService
         string stripeEventType,
         CancellationToken cancellationToken)
     {
-        // A completed Checkout Session can still be unpaid when an
-        // asynchronous payment method is used.
         if (session.Mode != "payment" ||
             session.Status != "complete" ||
             session.PaymentStatus != "paid")
@@ -321,8 +724,6 @@ public class PaymentService
                 "Stripe payment amount does not match the order.");
         }
 
-        // A second success event for an already-paid order must not
-        // create another confirmation email.
         if (order.PaymentStatus == "Paid")
             return;
 
@@ -341,7 +742,6 @@ public class PaymentService
 
         var paidAtUtc = DateTime.UtcNow;
 
-        // 1. Mark the order as paid.
         var update = Builders<Order>.Update
             .Set(x => x.PaymentStatus, "Paid")
             .Set(x => x.Status, "Processing")
@@ -364,8 +764,6 @@ public class PaymentService
                 "The order changed while payment was being processed.");
         }
 
-        // 2. Insert the email notification into MongoDB.
-        // This is part of the SAME transaction as the order update.
         var outboxMessage = new EmailOutboxMessage
         {
             EventId = stripeEventId,
@@ -422,12 +820,14 @@ public class PaymentService
                 "Stripe event user does not match the order owner.");
         }
 
-        // Never restore stock for a paid order.
         if (order.PaymentStatus == "Paid")
             return;
 
-        // A previously expired order has already restored its stock.
         if (order.PaymentStatus == "Expired")
+            return;
+
+        if (order.PaymentStatus == "Cancelled" ||
+            order.Status == "Cancelled")
             return;
 
         if (order.PaymentStatus != "Pending" ||
@@ -457,23 +857,10 @@ public class PaymentService
                 "The order changed while expiration was being processed.");
         }
 
-        // Restore inventory in the same transaction as the order update.
-        foreach (var item in order.Items)
-        {
-            var stockResult = await _products.UpdateOneAsync(
-                transaction,
-                x => x.Id == item.ProductId,
-                Builders<ShopProduct>.Update
-                    .Inc(x => x.StockQuantity, item.Quantity)
-                    .Set(x => x.UpdatedAt, DateTime.UtcNow),
-                cancellationToken: cancellationToken);
-
-            if (stockResult.ModifiedCount != 1)
-            {
-                throw new InvalidOperationException(
-                    $"Unable to restore inventory for product {item.ProductId}.");
-            }
-        }
+        await RestoreInventoryAsync(
+            transaction,
+            order,
+            cancellationToken);
     }
 
     // =========================================================
